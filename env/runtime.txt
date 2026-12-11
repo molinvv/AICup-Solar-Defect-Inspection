@@ -1,0 +1,4 @@
+3.13.5 | packaged by Anaconda, Inc. | (main, Jun 12 2025, 16:09:02) [GCC 11.2.0]
+torch 2.11.0+cu128 cuda 12.8 NVIDIA GeForce RTX 5090
+ultralytics 8.4.184 cv2 5.0.0 numpy 2.5.2 PIL 12.3.0
+NVIDIA GeForce RTX 5090, 580.95.05
