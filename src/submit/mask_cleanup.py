@@ -16,6 +16,12 @@
     python src/submit/mask_cleanup.py --sub outputs/fa.json --out outputs/mc.json
     只想做其中幾步：--no-remove、--no-fill、--no-dedupe
     --split：太大的區塊（可能是好幾片模組連在一起）依同張影像的模組長寬切成格子再補。
+4. 裁框（--clip，11/29 新增）：框伸進黑色區域的部分一定不屬於任何標準答案，
+   裁掉只會讓 IoU 變高（交集不變、聯集變小），r(g)、s(p) 都只會變好。
+   新的框 = 原本的框和「非黑色區域」的交集，取凸包（凸包一定是合法的多邊形）。
+   黑色的判斷比刪框更嚴格（R+G+B < --clip-black），並先把模組內部的小黑點補起來，避免裁到模組本身。
+   只跑裁框：python src/submit/mask_cleanup.py --sub outputs/mc.json --out outputs/cl.json --clip --no-remove --no-fill --no-dedupe
+   11/29：門檻 15 → 0.84309、門檻 30 → 0.84484（主要是 crack 進步）。--clip-black-eo / --clip-black-ir 可以分開設。
 """
 import argparse
 import csv
@@ -82,6 +88,11 @@ def main():
     ap.add_argument("--fill-max", type=float, default=1.6, help="補框：區塊面積最多是模組面積中位數的幾倍")
     ap.add_argument("--fill-rect", type=float, default=0.75, help="補框：區塊面積 ÷ 最小外接矩形面積至少要這麼多（形狀要像矩形）")
     ap.add_argument("--split", action="store_true", help="太大的區塊切成好幾片模組再補")
+    ap.add_argument("--clip", action="store_true", help="把框伸進黑色區域的部分裁掉")
+    ap.add_argument("--clip-black", type=int, default=15, help="裁框時 R+G+B 小於這個才算黑色")
+    ap.add_argument("--clip-min", type=float, default=0.003, help="黑色比例超過這個才裁")
+    ap.add_argument("--clip-black-eo", type=int, help="EO 的裁框黑色門檻（不給就用 --clip-black）")
+    ap.add_argument("--clip-black-ir", type=int, help="IR 的裁框黑色門檻（不給就用 --clip-black）")
     ap.add_argument("--no-remove", action="store_true")
     ap.add_argument("--no-fill", action="store_true")
     ap.add_argument("--no-dedupe", action="store_true")
@@ -153,6 +164,35 @@ def main():
 
         new = [o for o, k in zip(objs, keep) if k]
 
+        # 4. 裁框
+        if masked and args.clip:
+            cb = args.clip_black
+            if t == "eo" and args.clip_black_eo is not None:
+                cb = args.clip_black_eo
+            if t != "eo" and args.clip_black_ir is not None:
+                cb = args.clip_black_ir
+            strict = (img.astype(np.int32).sum(axis=2) >= cb).astype(np.uint8)
+            strict = cv2.morphologyEx(strict, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))  # 補模組內部的小黑點
+            for o, m, a, k in zip(objs, masks, areas, keep):
+                if not k or a == 0:
+                    continue
+                inside = m & strict
+                ia = int(inside.sum())
+                blk = 1 - ia / a
+                st[(t, "黑色比例總和", o["label"])] += blk
+                st[(t, "框數", o["label"])] += 1
+                if blk >= 0.01:
+                    st[(t, "黑色比例 ≥1% 的框", o["label"])] += 1
+                if blk < args.clip_min or ia == 0:
+                    continue
+                ys, xs = np.nonzero(inside)
+                hull = cv2.convexHull(np.stack([xs, ys], 1).astype(np.int32))
+                if cv2.contourArea(hull.astype(np.float32)) < 0.6 * a or len(hull) < 3:
+                    st[(t, "裁完太小，保留原框", o["label"])] += 1
+                    continue
+                o["points"] = [[float(x), float(y)] for x, y in hull.reshape(-1, 2)]
+                st[(t, "裁框", o["label"])] += 1
+
         # 2. 補上沒被任何框蓋住的區塊
         if masked and not args.no_fill:
             cover = np.zeros((H, W), np.uint8)
@@ -200,9 +240,13 @@ def main():
     names = {"eo": "EO", "color": "偽彩色", "gray": "灰階"}
     for t in ("eo", "color", "gray"):
         print("\n{}（有塗黑的影像 {} 張）".format(names[t], st[(t, "有塗黑的影像")]))
-        rows = sorted((k[1], k[2], v) for k, v in st.items() if k[0] == t and len(k) == 3)
+        rows = sorted((k[1], k[2], v) for k, v in st.items() if k[0] == t and len(k) == 3 and k[1] not in ("黑色比例總和", "框數"))
         for what, lab, v in rows:
-            print("  {:<22} {:<12} {:6d}".format(what, lab, v))
+            print("  {:<22} {:<12} {:6d}".format(what, lab, int(v)))
+        for lab in ("solar_panel", "hotspot", "crack"):
+            n_ = st[(t, "框數", lab)]
+            if n_:
+                print("  {:<12} 框伸進黑色區域的平均比例 {:.2%}（{} 個框）".format(lab, st[(t, "黑色比例總和", lab)] / n_, int(n_)))
     total = Counter(o["label"] for v in sub.values() for o in v)
     print("\n結果：solar_panel {}、hotspot {}、crack {} → {}".format(total["solar_panel"], total["hotspot"], total["crack"], args.out))
 
